@@ -113,3 +113,33 @@ button.danger-solid {
   color: var(--card);
   width: 100%;
 }
+/* Admin access matrix */
+.userblock {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.6rem 0.7rem;
+  margin-bottom: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.userhead { font-weight: 600; font-size: 0.9rem; }
+.userblock label.mode { font-size: 0.85rem; color: var(--text); display: flex; gap: 0.4rem; align-items: baseline; margin: 0; }
+.userblock input[type="radio"], .userblock input[type="checkbox"] { width: auto; }
+.userblock input[type="text"], .userblock input:not([type]) { font-size: 0.85rem; padding: 0.35rem 0.5rem; }
+.hostgrid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin-left: 1.4rem;
+}
+.hostgrid label {
+  font-size: 0.8rem;
+  color: var(--text);
+  display: flex;
+  gap: 0.35rem;
+  align-items: baseline;
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.hostgrid.off { opacity: 0.45; }

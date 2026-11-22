@@ -56,9 +56,21 @@ forwarded identity into its *own* session keeps that session until it
 expires app-side — fence-level revocation can't reach it. An unauthorized post-login redirect falls back
 to the portal rather than blocking the login.
 
-Admins manage allowlists from the portal (step-up gated, like every
-sensitive action), and **invites can carry an initial allowlist**, so a
-new user is scoped before their first ticket ever mints.
+Admins manage allowlists from the portal's **access matrix** (step-up
+gated, like every sensitive action): per user, "every service" — the
+empty-list default — or an explicit checkbox selection. **Invites can
+carry an initial allowlist**, so a new user is scoped before their first
+ticket ever mints.
+
+The matrix needs to know which services exist, and stile deliberately
+has no config for that — the reverse proxy owns the route table. Instead
+the gate **learns** hostnames as forward_auth consults it (`hosts.json`
+in the data dir, hand-editable like `users.json`: delete an entry to
+forget a retired service). Only proxy-attested requests teach it —
+ticket redirect targets never do, so a signed-in user cannot seed the
+matrix with made-up hosts — and the set is capped in case forward_auth
+is ever put in front of a wildcard route, where client-chosen Host
+headers would otherwise grow it without bound.
 
 ## Threat model — read this before using it
 

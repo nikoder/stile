@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -1752,5 +1753,155 @@ func TestTicketPortFormRoundTrip(t *testing.T) {
 	tok, err := verifyToken(app.cfg.SessionSecret, tokenSvc, sc.Value, time.Now())
 	if err != nil || tok.Host != "app.example.com" {
 		t.Fatalf("svc cookie not canonical: %v %+v", err, tok)
+	}
+}
+
+// ---- learned hosts / access matrix -------------------------------------------
+
+func getAs(h http.Handler, path string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", path, nil)
+	for _, c := range cookies {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// Every real forward_auth consultation teaches the gate its hostname —
+// authorized or not — canonically, and the knowledge survives a restart.
+func TestVerifyLearnsForwardedHost(t *testing.T) {
+	app, h := testApp(t)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, fwdReq("/verify", "app.example.com:443", "/x"))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous verify: %d", w.Code)
+	}
+	if _, ok := app.hosts.Hosts()["app.example.com"]; !ok {
+		t.Fatalf("forwarded host not learned canonically: %v", app.hosts.Hosts())
+	}
+	l2 := openHostLog(filepath.Join(app.cfg.DataDir, "hosts.json"))
+	if _, ok := l2.Hosts()["app.example.com"]; !ok {
+		t.Fatal("learned host not persisted")
+	}
+}
+
+// The portal's own hostname is infrastructure, not a gated service.
+func TestVerifyDoesNotLearnPortalHost(t *testing.T) {
+	app, h := testApp(t)
+	r := fwdReq("/verify", "app.example.com", "/x")
+	r.Header.Set("X-Forwarded-Host", "tap.example.com")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if len(app.hosts.Hosts()) != 0 {
+		t.Fatalf("portal host learned: %v", app.hosts.Hosts())
+	}
+}
+
+// Without the forward_auth tells, the X-Forwarded-* bundle is
+// client-controlled — nothing may be learned from it.
+func TestVerifyNonForwardedDoesNotLearn(t *testing.T) {
+	app, h := testApp(t)
+	r := httptest.NewRequest("GET", "/verify", nil)
+	r.Host = "app.example.com"
+	r.Header.Set("X-Forwarded-Host", "fake.example.com")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if len(app.hosts.Hosts()) != 0 {
+		t.Fatalf("learned from a non-forwarded request: %v", app.hosts.Hosts())
+	}
+}
+
+// Ticket minting takes an arbitrary in-zone rd from any signed-in user —
+// learning there would let users pollute the matrix.
+func TestTicketMintDoesNotLearn(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	w := postAs(h, "/api/ticket", "https://tap.example.com",
+		[]*http.Cookie{portalCookie(t, app, "ada")},
+		map[string]string{"rd": "https://sneaky.example.com/"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("ticket mint failed: %d: %s", w.Code, w.Body)
+	}
+	if len(app.hosts.Hosts()) != 0 {
+		t.Fatalf("ticket mint learned a host: %v", app.hosts.Hosts())
+	}
+}
+
+// /api/hosts is the matrix's read surface: admin only, rows the union of
+// learned hosts and allowlist-only hosts (marked apart via "seen").
+func TestHostsListAuthzAndUnion(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	addFakeUser(t, app, "admin")
+	app.cfg.AdminUsers = []string{"admin"}
+	if err := app.store.SetAllowedHosts("ada", []string{"granted.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	h.ServeHTTP(httptest.NewRecorder(), fwdReq("/verify", "seen.example.com", "/"))
+
+	if w := getAs(h, "/api/hosts", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous /api/hosts: %d", w.Code)
+	}
+	if w := getAs(h, "/api/hosts", []*http.Cookie{portalCookie(t, app, "ada")}); w.Code != http.StatusForbidden {
+		t.Fatalf("non-admin /api/hosts: %d", w.Code)
+	}
+	w := getAs(h, "/api/hosts", []*http.Cookie{portalCookie(t, app, "admin")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin /api/hosts: %d: %s", w.Code, w.Body)
+	}
+	var resp struct {
+		Hosts []struct {
+			Host string `json:"host"`
+			Seen bool   `json:"seen"`
+		} `json:"hosts"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	got := map[string]bool{}
+	for _, row := range resp.Hosts {
+		got[row.Host] = row.Seen
+	}
+	if seen, ok := got["seen.example.com"]; !ok || !seen {
+		t.Fatalf("learned host missing or not marked seen: %v", got)
+	}
+	if seen, ok := got["granted.example.com"]; !ok || seen {
+		t.Fatalf("allowlist-only host missing or wrongly marked seen: %v", got)
+	}
+}
+
+// Deleting an entry from hosts.json by hand is the documented cleanup —
+// it must take effect without a restart.
+func TestHostLogExternalEditReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts.json")
+	l := openHostLog(path)
+	l.Observe("old.example.com")
+	l.Observe("keep.example.com")
+	if err := os.WriteFile(path, []byte(`{"keep.example.com":{"first_seen":"2026-01-01T00:00:00Z","last_seen":"2026-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(2 * time.Second)
+	os.Chtimes(path, past, past)
+	hosts := l.Hosts()
+	if _, ok := hosts["old.example.com"]; ok {
+		t.Fatal("hand-deleted host survived the reload")
+	}
+	if _, ok := hosts["keep.example.com"]; !ok {
+		t.Fatal("kept host lost in the reload")
+	}
+}
+
+// The cap bounds damage if forward_auth ever fronts a wildcard route:
+// client-chosen Host headers must not grow the file without limit.
+func TestHostLogCap(t *testing.T) {
+	l := openHostLog(filepath.Join(t.TempDir(), "hosts.json"))
+	for i := 0; i < maxLearnedHosts; i++ {
+		l.Observe(fmt.Sprintf("h%d.example.com", i))
+	}
+	l.Observe("straw.example.com")
+	if _, ok := l.Hosts()["straw.example.com"]; ok {
+		t.Fatal("cap not enforced")
+	}
+	if n := len(l.Hosts()); n != maxLearnedHosts {
+		t.Fatalf("expected %d hosts, got %d", maxLearnedHosts, n)
 	}
 }

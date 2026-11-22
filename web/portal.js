@@ -273,40 +273,130 @@ $('forgetBtn').addEventListener('click', async () => {
   location.reload();
 });
 
-$('loadUsers').addEventListener('click', async () => {
-  let data;
+// The access matrix: per user, "every service" (the empty-list default)
+// or an explicit checkbox selection over the hosts the gate has learned.
+async function loadMatrix() {
+  let users, hosts;
   try {
-    const res = await fetch('/api/users');
-    data = await res.json();
-    if (!res.ok) throw new Error(data.error || res.status);
+    const [uRes, hRes] = await Promise.all([fetch('/api/users'), fetch('/api/hosts')]);
+    const uData = await uRes.json();
+    if (!uRes.ok) throw new Error(uData.error || uRes.status);
+    const hData = await hRes.json();
+    if (!hRes.ok) throw new Error(hData.error || hRes.status);
+    users = uData.users;
+    hosts = hData.hosts || [];
   } catch (err) { showMsg($('msg'), err.message || String(err), 'error'); return; }
   const box = $('usersBox');
   box.textContent = '';
-  for (const u of data.users) {
-    const row = document.createElement('div');
-    row.className = 'row';
-    const name = document.createElement('span');
-    name.textContent = u.username + (u.admin ? ' ★' : '') + (u.disputed ? ' ❄' : '') + ' (' + u.keys + ')';
-    name.style.minWidth = '7rem';
-    const hosts = document.createElement('input');
-    hosts.value = (u.allowed_hosts || []).join(', ');
-    hosts.placeholder = 'all hosts';
-    const save = document.createElement('button');
-    save.type = 'button';
-    save.className = 'mini';
-    save.textContent = 'Save';
-    save.addEventListener('click', async () => {
-      const list = hosts.value.split(',').map(h => h.trim()).filter(Boolean);
-      try {
-        const action = await stepUp('set-hosts');
-        await postJSON('/api/users/hosts', { username: u.username, hosts: list, action_token: action });
-        showMsg($('msg'), 'Hosts for "' + u.username + '" saved' + (list.length ? '.' : ' (all hosts).'), 'ok');
-      } catch (err) { showMsg($('msg'), err.message || String(err), 'error'); }
-    });
-    row.append(name, hosts, save);
-    box.append(row);
+  for (const u of users) box.append(renderUserAccess(u, hosts));
+}
+
+function renderUserAccess(u, hosts) {
+  const block = document.createElement('div');
+  block.className = 'userblock';
+
+  const head = document.createElement('div');
+  head.className = 'userhead';
+  head.textContent = u.username + (u.admin ? ' ★' : '') + (u.disputed ? ' ❄' : '')
+    + ' — ' + u.keys + (u.keys === 1 ? ' key' : ' keys');
+  block.append(head);
+
+  const current = (u.allowed_hosts || []).map(h => h.toLowerCase());
+  let mode = current.length ? 'selected' : 'all';
+
+  // Rows: every host the gate knows, plus any already on this user's
+  // list (e.g. granted before its service was first visited).
+  const seen = new Set(hosts.filter(h => h.seen).map(h => h.host));
+  const names = hosts.map(h => h.host);
+  for (const h of current) if (!names.includes(h)) names.push(h);
+  names.sort();
+
+  const radioName = 'mode-' + u.username;
+  const grid = document.createElement('div');
+  grid.className = 'hostgrid';
+  const boxes = [];
+  for (const h of names) {
+    const lab = document.createElement('label');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = h;
+    // Under "every service" the boxes show the effect: all access.
+    cb.checked = mode === 'all' || current.includes(h);
+    boxes.push(cb);
+    lab.append(cb, document.createTextNode(' ' + h + (seen.has(h) ? '' : ' (never visited)')));
+    grid.append(lab);
   }
-});
+  const extra = document.createElement('input');
+  extra.placeholder = 'more hosts (comma-separated)';
+  extra.autocapitalize = 'none';
+  extra.spellcheck = false;
+
+  // Switching away from "selected" remembers the ticks so an accidental
+  // round-trip through "every service" doesn't erase a careful selection.
+  let savedTicks = null;
+  function applyMode() {
+    const all = mode === 'all';
+    grid.classList.toggle('off', all);
+    for (const cb of boxes) {
+      cb.disabled = all;
+      if (all) cb.checked = true;
+    }
+    if (!all && savedTicks) {
+      for (const cb of boxes) cb.checked = savedTicks.has(cb.value);
+      savedTicks = null;
+    }
+    extra.disabled = all;
+  }
+  function makeRadio(value, text) {
+    const lab = document.createElement('label');
+    lab.className = 'mode';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = radioName;
+    radio.value = value;
+    radio.checked = mode === value;
+    radio.addEventListener('change', () => {
+      if (value === 'all') savedTicks = new Set(boxes.filter(cb => cb.checked).map(cb => cb.value));
+      mode = value;
+      applyMode();
+    });
+    lab.append(radio, document.createTextNode(' ' + text));
+    return lab;
+  }
+  block.append(makeRadio('all', 'Every service (default)'), makeRadio('selected', 'Only selected services:'), grid, extra);
+  applyMode();
+
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.className = 'mini';
+  save.textContent = 'Save access (tap key)';
+  save.addEventListener('click', async () => {
+    let list = [];
+    if (mode === 'selected') {
+      list = boxes.filter(cb => cb.checked).map(cb => cb.value);
+      for (const h of extra.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)) {
+        if (!list.includes(h)) list.push(h);
+      }
+      // Refused BEFORE the key tap: an empty list is the server's
+      // spelling of "every service", the opposite of what unticking
+      // everything looks like it means.
+      if (!list.length) {
+        showMsg($('msg'), 'Nothing selected — that would mean EVERY service. Tick at least one host, or choose "Every service" explicitly.', 'error');
+        return;
+      }
+    }
+    try {
+      const action = await stepUp('set-hosts');
+      await postJSON('/api/users/hosts', { username: u.username, hosts: list, action_token: action });
+      showMsg($('msg'), 'Access for "' + u.username + '" saved' + (list.length ? '.' : ' (every service).'), 'ok');
+      await loadMatrix();
+    } catch (err) { showMsg($('msg'), err.message || String(err), 'error'); }
+  });
+  block.append(save);
+  return block;
+}
+
+$('loadUsers').addEventListener('click', loadMatrix);
 
 $('disarmForm').addEventListener('submit', async ev => {
   ev.preventDefault();

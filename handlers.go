@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ type App struct {
 	cfg     *Config
 	store   *Store
 	wa      *webauthn.WebAuthn
+	hosts   *hostLog
 	pending *pendingStore
 	codes   *codeStore
 	limiter *limiter
@@ -89,6 +91,7 @@ func (a *App) Routes(static fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/keys/delete", a.handleKeyDelete)
 	mux.HandleFunc("POST /api/keys/add/begin", a.handleKeyAddBegin)
 	mux.HandleFunc("GET /api/users", a.handleUsersList)
+	mux.HandleFunc("GET /api/hosts", a.handleHostsList)
 	mux.HandleFunc("POST /api/users/hosts", a.handleSetHosts)
 	mux.HandleFunc("POST /api/invite", a.handleInvite)
 	mux.HandleFunc("POST /api/logout", a.handleLogout)
@@ -148,6 +151,13 @@ func (a *App) handleVerify(w http.ResponseWriter, r *http.Request) {
 		canonHost(requestHostname(r)) != canonHost(a.cfg.PortalURL.Hostname())
 
 	if isFwd {
+		// Learn the host for the admin access matrix: this request was
+		// provably forwarded by the proxy for this hostname, so it belongs
+		// to the real gated universe — regardless of whether the request
+		// itself ends up authorized.
+		if canonHost(fwdHost) != canonHost(a.cfg.PortalURL.Hostname()) {
+			a.hosts.Observe(fwdHost)
+		}
 		if a.redeemTicket(w, r, fwdHost) {
 			return
 		}
@@ -1001,6 +1011,53 @@ func (a *App) handleUsersList(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, map[string]any{"users": rows})
+}
+
+// handleHostsList powers the admin access matrix: the learned gated
+// hosts, unioned with every host already named in a user allowlist — so
+// a granted-but-not-yet-visited host still shows up as a row instead of
+// silently vanishing from the editor.
+func (a *App) handleHostsList(w http.ResponseWriter, r *http.Request) {
+	_, rec, ok := a.checkPortalSession(r)
+	if !ok {
+		jsonError(w, "not signed in", http.StatusUnauthorized)
+		return
+	}
+	if !a.isAdmin(rec) {
+		jsonError(w, "admin only", http.StatusForbidden)
+		return
+	}
+	type row struct {
+		Host string `json:"host"`
+		// Seen distinguishes hosts the gate has actually been asked about
+		// from ones that only appear in someone's allowlist.
+		Seen      bool       `json:"seen"`
+		FirstSeen *time.Time `json:"first_seen,omitempty"`
+		LastSeen  *time.Time `json:"last_seen,omitempty"`
+	}
+	rows := map[string]row{}
+	for h, e := range a.hosts.Hosts() {
+		e := e
+		rows[h] = row{Host: h, Seen: true, FirstSeen: &e.FirstSeen, LastSeen: &e.LastSeen}
+	}
+	for _, u := range a.store.Users() {
+		for _, h := range u.AllowedHosts {
+			h = canonHost(h)
+			if _, ok := rows[h]; !ok {
+				rows[h] = row{Host: h}
+			}
+		}
+	}
+	names := make([]string, 0, len(rows))
+	for h := range rows {
+		names = append(names, h)
+	}
+	sort.Strings(names)
+	out := make([]row, 0, len(names))
+	for _, h := range names {
+		out = append(out, rows[h])
+	}
+	writeJSON(w, map[string]any{"hosts": out})
 }
 
 // handleSetHosts replaces a user's host allowlist: admin + fresh tap.

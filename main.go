@@ -141,6 +141,7 @@ func newApp(cfg *Config, store *Store) (*App, error) {
 		cfg:     cfg,
 		store:   store,
 		wa:      wa,
+		hosts:   openHostLog(filepath.Join(cfg.DataDir, "hosts.json")),
 		pending: newPendingStore(5 * time.Minute),
 		codes:   newCodeStore(),
 		limiter: newLimiter(5 * time.Minute),
