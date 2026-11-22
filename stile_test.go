@@ -1636,16 +1636,15 @@ func TestInviteHostsRefusedForExistingUser(t *testing.T) {
 	}
 }
 
+// stile authorizes hostnames, never host:port pairs — every port
+// spelling is an alias of the same entry (the proxy routes them all to
+// the same backend anyway).
 func TestMayAccessPortForms(t *testing.T) {
 	r := &UserRecord{AllowedHosts: []string{"app.example.com"}}
-	if !r.MayAccess("app.example.com:443") {
-		t.Fatal("default https port form refused")
-	}
-	if !r.MayAccess("app.example.com:80") {
-		t.Fatal("default http port form refused")
-	}
-	if r.MayAccess("app.example.com:8443") {
-		t.Fatal("non-default port widened")
+	for _, form := range []string{"app.example.com:443", "app.example.com:80", "app.example.com:8443"} {
+		if !r.MayAccess(form) {
+			t.Fatalf("port alias %q refused", form)
+		}
 	}
 	r2 := &UserRecord{AllowedHosts: []string{"app.example.com:443"}}
 	if !r2.MayAccess("app.example.com") {
@@ -1665,8 +1664,10 @@ func TestCanonHostSingleStrip(t *testing.T) {
 	if got := canonHost("APP.example.com:443 "); got != "app.example.com" {
 		t.Fatalf("default port not stripped: %q", got)
 	}
-	if got := canonHost("app.example.com:8443"); got != "app.example.com:8443" {
-		t.Fatalf("non-default port stripped: %q", got)
+	// ANY port strips, not just defaults: port variants must collapse to
+	// one canonical entry everywhere (authorization, learning, binding).
+	if got := canonHost("app.example.com:8443"); got != "app.example.com" {
+		t.Fatalf("non-default port survived canonicalization: %q", got)
 	}
 }
 
@@ -1887,6 +1888,24 @@ func TestHostLogExternalEditReload(t *testing.T) {
 	}
 	if _, ok := hosts["keep.example.com"]; !ok {
 		t.Fatal("kept host lost in the reload")
+	}
+}
+
+// F1 (matrix review round): port variants are aliases of one hostname,
+// never distinct learnable entries — otherwise any unauthenticated LAN
+// client could fill the cap (and flood the matrix with grantable junk)
+// by replaying one gated host under 65k port spellings.
+func TestObservePortAliasesCollapse(t *testing.T) {
+	app, h := testApp(t)
+	for _, host := range []string{"app.example.com", "app.example.com:443", "app.example.com:12345", "app.example.com:9999"} {
+		h.ServeHTTP(httptest.NewRecorder(), fwdReq("/verify", host, "/"))
+	}
+	hosts := app.hosts.Hosts()
+	if len(hosts) != 1 {
+		t.Fatalf("port variants learned as distinct entries: %v", hosts)
+	}
+	if _, ok := hosts["app.example.com"]; !ok {
+		t.Fatalf("canonical entry missing: %v", hosts)
 	}
 }
 

@@ -62,9 +62,11 @@ var stepUpOps = map[string]bool{"delete-key": true, "add-key": true, "invite": t
 
 var usernameRe = regexp.MustCompile(`^[a-z0-9._-]{1,32}$`)
 
-// hostRe accepts the hostnames admins may put in allowlists — matched
-// verbatim (lowercased) against X-Forwarded-Host.
-var hostRe = regexp.MustCompile(`^[a-z0-9.-]{1,253}(:[0-9]{1,5})?$`)
+// hostRe accepts the hostnames admins may put in allowlists — compared
+// canonically (lowercased, port-stripped) against X-Forwarded-Host. No
+// port group: every caller canonicalizes first, and stile authorizes
+// hostnames, never host:port pairs (see canonHost).
+var hostRe = regexp.MustCompile(`^[a-z0-9.-]{1,253}$`)
 
 func (a *App) Routes(static fs.FS) http.Handler {
 	mux := http.NewServeMux()

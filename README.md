@@ -43,9 +43,15 @@ Nothing stile mints is ever a domain-wide bearer token:
 Authentication answers "is this an enrolled human?"; authorization
 answers "may *this* human cross at *this* fence?" Each user can carry an
 `allowed_hosts` list — exact hostnames, matched against
-`X-Forwarded-Host`. **Empty or absent means every gated host**, which
-keeps single-operator deployments zero-config and is why clearing the
-field in the admin UI restores access rather than denying everything.
+`X-Forwarded-Host`. stile authorizes **hostnames, never host:port
+pairs**: every port spelling is an alias of the same entry, because a
+host-matching reverse proxy routes them all to the same backend anyway —
+services needing port-distinct policy need distinct hostnames. **Empty
+or absent means every gated host**, which keeps single-operator
+deployments zero-config and is why clearing the field in the admin UI
+restores access rather than denying everything. Consequently there is no
+"deny everything" state in the matrix: locking an account out entirely
+is what the freeze/dispute flow (or deleting its credentials) is for.
 
 The list is enforced in three places: ticket minting (the portal refuses
 to mint for a de-listed host), ticket redemption, and every service

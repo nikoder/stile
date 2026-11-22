@@ -34,6 +34,7 @@ type hostLog struct {
 	loadedMod  time.Time
 	loadedSize int64
 	lastSave   time.Time
+	lastCapLog time.Time
 }
 
 // maxLearnedHosts caps the log: with every gated host named explicitly in
@@ -105,7 +106,13 @@ func (l *hostLog) Observe(host string) {
 	e, ok := l.data[host]
 	if !ok {
 		if len(l.data) >= maxLearnedHosts {
-			log.Printf("host log full (%d entries): not learning %q", maxLearnedHosts, host)
+			// Rate-limited: a full log is reachable by unauthenticated
+			// traffic (via a gated wildcard route), so logging every
+			// refusal would hand that traffic a log-amplification lever.
+			if now.Sub(l.lastCapLog) >= time.Minute {
+				l.lastCapLog = now
+				log.Printf("host log full (%d entries): not learning %q (further refusals logged at most once a minute)", maxLearnedHosts, host)
+			}
 			return
 		}
 		l.data[host] = &hostSeen{FirstSeen: now, LastSeen: now}

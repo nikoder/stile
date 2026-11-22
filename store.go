@@ -238,18 +238,23 @@ func (s *Store) DeleteCredential(username string, credID []byte) error {
 	return fmt.Errorf("unknown credential for %q", username)
 }
 
-// canonHost canonicalizes a hostname for allowlist comparison: lowercase
-// (plain ToLower + ==, NOT EqualFold — full Unicode folding would make
-// this code's safety rest on the reverse proxy never routing a
-// Unicode-Host request here) and default ports stripped, so a
-// non-browser client sending "app.example.com:443" matches the entry
-// "app.example.com". Non-default ports stay significant.
+// canonHost canonicalizes a hostname for comparison and learning:
+// lowercase (plain ToLower + ==, NOT EqualFold — full Unicode folding
+// would make this code's safety rest on the reverse proxy never routing
+// a Unicode-Host request here) and ANY port stripped. stile authorizes
+// HOSTNAMES, never host:port pairs: the reverse proxy's host matching
+// ignores the Host header's port, so two spellings differing only by
+// port reach the SAME backend — port-distinct authorization is
+// unexpressible behind such a proxy, and treating port variants as
+// distinct would turn every gated host into 65k learnable, grantable
+// aliases (de-listing the canonical name would not revoke an alias
+// grant). Port-distinct services need distinct hostnames.
 func canonHost(h string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
 	// SplitHostPort rather than suffix-trims: exactly ONE port is
-	// considered, so a malformed "host:80:443" cannot double-strip its
-	// way to a clean hostname.
-	if host, port, err := net.SplitHostPort(h); err == nil && (port == "443" || port == "80") {
+	// considered, so a malformed "host:80:443" cannot strip its way to a
+	// clean hostname (it stays uncanonical and matches nothing).
+	if host, _, err := net.SplitHostPort(h); err == nil {
 		return host
 	}
 	return h
