@@ -1,2 +1,4 @@
 stile
 *.tmp
+users.json
+hosts.json
