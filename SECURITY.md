@@ -26,3 +26,10 @@ physical-theft trade-offs, and the freeze mechanism as the stolen-key
 remediation. Reports that the documented trade-offs exist won't be treated
 as vulnerabilities — reports that the implementation fails to deliver what
 the documentation promises absolutely will.
+
+One surface worth naming for anyone probing: `/api/ticket` is the single
+endpoint that deliberately answers credentialed cross-origin requests,
+and only to the https origin of a gated host, for a ticket bound to that
+origin's own host (background session renewal — see the README). Any way
+to obtain a ticket cross-origin for a *different* host, or from an
+origin the gate does not front, is exactly the kind of report wanted.

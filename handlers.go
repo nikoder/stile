@@ -82,6 +82,7 @@ func (a *App) Routes(static fs.FS) http.Handler {
 
 	mux.HandleFunc("GET /api/session", a.handleSession)
 	mux.HandleFunc("POST /api/ticket", a.handleTicket)
+	mux.HandleFunc("OPTIONS /api/ticket", a.handleTicketPreflight)
 	mux.HandleFunc("POST /api/login/begin", a.handleLoginBegin)
 	mux.HandleFunc("POST /api/login/finish", a.handleLoginFinish)
 	mux.HandleFunc("POST /api/enroll/begin", a.handleEnrollBegin)
@@ -173,6 +174,12 @@ func (a *App) handleVerify(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, a.cfg.PortalURL.String()+"/?rd="+url.QueryEscape(rd), http.StatusFound)
 			return
 		}
+		// A failing non-HTML request learns where renewal lives: Caddy
+		// copies non-2xx forward_auth responses to the client, headers
+		// included, so an open page can read this off its own origin's 401
+		// and renew in the background (see README). It names nothing the
+		// HTML branch's redirect doesn't already.
+		w.Header().Set("X-Stile-Portal", a.cfg.PortalURL.String())
 	}
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
 }
@@ -341,9 +348,32 @@ func (a *App) handleSession(w http.ResponseWriter, r *http.Request) {
 
 // handleTicket mints a one-time service ticket for an already-signed-in
 // browser (the fresh-login path gets its ticket from login/finish).
+//
+// Besides the portal's own page, the page of a GATED APP may call this
+// cross-origin to renew its lapsed service session in the background
+// (single-page apps never navigate, so the normal portal bounce never
+// happens for them). Renewal still happens here, at the portal, with the
+// portal session — no cookie gains the power to renew itself — and an
+// app page may request a ticket only for ITS OWN host, so it can obtain
+// nothing a top-level visit to itself wouldn't already give its user.
+// Background mints deliberately do not slide the portal session: keeping
+// that alive still requires a human actually using the portal.
 func (a *App) handleTicket(w http.ResponseWriter, r *http.Request) {
+	appHost := ""
 	if !a.checkOrigin(r) {
-		jsonError(w, "bad origin", http.StatusForbidden)
+		origin, host, ok := a.appOrigin(r)
+		if !ok {
+			jsonError(w, "bad origin", http.StatusForbidden)
+			return
+		}
+		// From here every response — refusals included — carries the CORS
+		// grant: the page must be able to read a 401 ("portal session
+		// gone, navigate to sign in") as distinct from a network error.
+		corsTicket(w, origin)
+		appHost = host
+	}
+	if !a.limiter.Allow("ticket:"+clientIP(r), 60) {
+		jsonError(w, "slow down", http.StatusTooManyRequests)
 		return
 	}
 	tok, rec, ok := a.checkPortalSession(r)
@@ -362,11 +392,72 @@ func (a *App) handleTicket(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "bad redirect target", http.StatusBadRequest)
 		return
 	}
+	if appHost != "" {
+		// Origin-bound: an app page renews only itself, never another app.
+		if u, err := url.Parse(target); err != nil || canonHost(u.Host) != appHost {
+			jsonError(w, "app pages may only request tickets for their own host", http.StatusForbidden)
+			return
+		}
+	}
 	if !a.authorizedTarget(rec, target) {
 		jsonError(w, "not authorized for this service", http.StatusForbidden)
 		return
 	}
 	writeJSON(w, map[string]string{"redirect": a.ticketRedirect(tok.Username, target, svcCapFor(tok))})
+}
+
+// appOrigin reports whether a cross-origin request comes from the page of
+// a gated app this instance fronts: https, hostname inside the RP zone,
+// not the portal itself, and a host the gate has actually been consulted
+// for. The learned-set condition keeps arbitrary in-zone names that are
+// not behind forward_auth empty-handed, and it is self-healing exactly
+// where it matters: the 401 that sends a page here was itself a forwarded
+// /verify consult that (re)taught the gate that page's host.
+func (a *App) appOrigin(r *http.Request) (origin, host string, ok bool) {
+	origin = r.Header.Get("Origin")
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Path != "" {
+		return "", "", false
+	}
+	h := u.Hostname()
+	if h != a.cfg.RPID && !strings.HasSuffix(h, "."+a.cfg.RPID) {
+		return "", "", false
+	}
+	host = canonHost(u.Host)
+	if host == canonHost(a.cfg.PortalURL.Hostname()) || !a.hosts.Seen(host) {
+		return "", "", false
+	}
+	return origin, host, true
+}
+
+// corsTicket emits the CORS grant for /api/ticket — the ONE portal
+// endpoint a gated app's page may call cross-origin. The origin is echoed
+// exactly (never a wildcard; wildcards cannot carry credentials anyway),
+// and Vary: Origin keeps any cache from serving one origin's grant to
+// another.
+func corsTicket(w http.ResponseWriter, origin string) {
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Set("Access-Control-Allow-Credentials", "true")
+	h.Add("Vary", "Origin")
+}
+
+// handleTicketPreflight answers the CORS preflight for /api/ticket.
+// Preflights carry no cookies, so only the origin's standing can be
+// checked here; the session and the user's allowlist are enforced on the
+// POST itself. Answering a gated origin's preflight grants nothing.
+func (a *App) handleTicketPreflight(w http.ResponseWriter, r *http.Request) {
+	origin, _, ok := a.appOrigin(r)
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	corsTicket(w, origin)
+	h := w.Header()
+	h.Set("Access-Control-Allow-Methods", "POST")
+	h.Set("Access-Control-Allow-Headers", "Content-Type")
+	h.Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // authorizedTarget applies the user's host allowlist to a redirect

@@ -130,6 +130,15 @@ func (l *hostLog) Observe(host string) {
 	}
 }
 
+// Seen reports whether the gate has been consulted for host.
+func (l *hostLog) Seen(host string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.maybeReloadLocked()
+	_, ok := l.data[canonHost(host)]
+	return ok
+}
+
 // Hosts returns a copy of the learned set.
 func (l *hostLog) Hosts() map[string]hostSeen {
 	l.mu.Lock()

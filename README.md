@@ -38,6 +38,39 @@ Nothing stile mints is ever a domain-wide bearer token:
    change, no restart) and every outstanding session for that user dies
    within one request. Deleting the user works too.
 
+### Background renewal for pages that never navigate
+
+A single-page app's tab can outlive its 8 h service cookie; its fetches
+then fail with 401s until a reload, which can lose in-page state. A
+stile-aware page can renew itself instead: the 401 from `/verify`
+carries `X-Stile-Portal`, and the page may `POST {"rd": <its own URL>}`
+to `<portal>/api/ticket` with `credentials: 'include'` — the **one**
+portal endpoint that answers cross-origin, and only to the https origin
+of a host the gate actually fronts — then fetch the returned redirect on
+its own origin to redeem the ticket into a fresh cookie and retry.
+
+The two-tier design is preserved: renewal still happens at the portal,
+mediated by the portal session; no cookie can renew itself. The ticket
+is bound to the requesting origin's **own host**, so a page (even a
+compromised one) can obtain nothing a top-level visit to itself wouldn't
+already give its user, and never a ticket for another app. A 401 from
+the portal means the portal session itself has ended — fall back to a
+top-level navigation so the human can sign in. Background mints
+deliberately do **not** slide the portal session: keeping that alive
+still requires a human actually using the portal.
+
+```js
+// On a 401 from the app's own origin:
+const portal = resp.headers.get('X-Stile-Portal');
+const { redirect } = await (await fetch(portal + '/api/ticket', {
+  method: 'POST', credentials: 'include',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ rd: location.origin + '/' }),
+})).json();
+await fetch(redirect);   // same origin: redeems the ticket, sets the cookie
+// ...retry the request that was refused.
+```
+
 ## Authorization: per-user host allowlists
 
 Authentication answers "is this an enrolled human?"; authorization

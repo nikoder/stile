@@ -1924,3 +1924,205 @@ func TestHostLogCap(t *testing.T) {
 		t.Fatalf("expected %d hosts, got %d", maxLearnedHosts, n)
 	}
 }
+
+// ---- background renewal (cross-origin ticket) ---------------------------------
+
+// teachHost makes the gate learn a host the way production does: a real
+// forwarded /verify consult.
+func teachHost(h http.Handler, host string) {
+	h.ServeHTTP(httptest.NewRecorder(), fwdReq("/verify", host, "/"))
+}
+
+// A gated app's page gets a ticket for its own host, CORS-readable, and
+// the ticket redeems on a non-HTML forwarded request (the fetch path).
+func TestAppTicketOwnHost(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	teachHost(h, "app.example.com")
+
+	w := postAs(h, "/api/ticket", "https://app.example.com",
+		[]*http.Cookie{portalCookie(t, app, "ada")},
+		map[string]string{"rd": "https://app.example.com/deep?x=1"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("app-origin ticket refused: %d: %s", w.Code, w.Body)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("CORS origin = %q", got)
+	}
+	if w.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatal("missing credentials grant")
+	}
+	var resp struct{ Redirect string }
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	u, err := url.Parse(resp.Redirect)
+	if err != nil || u.Host != "app.example.com" || u.Query().Get(ticketParam) == "" {
+		t.Fatalf("bad redirect: %q", resp.Redirect)
+	}
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, fwdReq("/verify", "app.example.com", "/deep?"+ticketParam+"="+u.Query().Get(ticketParam)+"&x=1"))
+	if w2.Code != http.StatusFound {
+		t.Fatalf("non-HTML redemption: %d: %s", w2.Code, w2.Body)
+	}
+	redeemed := false
+	for _, c := range w2.Result().Cookies() {
+		if c.Name == svcCookieName && c.Value != "" {
+			redeemed = true
+		}
+	}
+	if !redeemed {
+		t.Fatal("no service cookie set on non-HTML redemption")
+	}
+}
+
+// Origin-bound: the same valid app origin asking for ANOTHER host's rd is
+// refused — but readably (the refusal keeps the CORS grant).
+func TestAppTicketCrossHostRefused(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	teachHost(h, "app.example.com")
+	teachHost(h, "other.example.com")
+	w := postAs(h, "/api/ticket", "https://app.example.com",
+		[]*http.Cookie{portalCookie(t, app, "ada")},
+		map[string]string{"rd": "https://other.example.com/"})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-host ticket: %d: %s", w.Code, w.Body)
+	}
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		t.Fatal("refusal to a valid app origin must stay CORS-readable")
+	}
+}
+
+// Origins without standing — wrong scheme, outside the zone, never seen
+// by the gate, or no origin at all — get nothing, with no CORS headers.
+func TestAppTicketOriginGates(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	teachHost(h, "app.example.com")
+	for name, origin := range map[string]string{
+		"http":      "http://app.example.com",
+		"outside":   "https://app.elsewhere.com",
+		"unlearned": "https://ghost.example.com",
+		"null":      "null",
+	} {
+		w := postAs(h, "/api/ticket", origin,
+			[]*http.Cookie{portalCookie(t, app, "ada")},
+			map[string]string{"rd": "https://app.example.com/"})
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s origin accepted: %d", name, w.Code)
+		}
+		if w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("%s refusal leaked CORS headers", name)
+		}
+	}
+}
+
+// No portal session: 401, still CORS-readable so the page knows to fall
+// back to a top-level navigation.
+func TestAppTicketNoSession(t *testing.T) {
+	_, h := testApp(t)
+	teachHost(h, "app.example.com")
+	w := postAs(h, "/api/ticket", "https://app.example.com", nil,
+		map[string]string{"rd": "https://app.example.com/"})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("no-session: %d", w.Code)
+	}
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		t.Fatal("401 must stay CORS-readable")
+	}
+}
+
+// The user's allowlist binds background renewal exactly like a visit.
+func TestAppTicketAllowlistEnforced(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	if err := app.store.SetAllowedHosts("ada", []string{"elsewhere.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	teachHost(h, "app.example.com")
+	w := postAs(h, "/api/ticket", "https://app.example.com",
+		[]*http.Cookie{portalCookie(t, app, "ada")},
+		map[string]string{"rd": "https://app.example.com/"})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("de-listed user got an app ticket: %d", w.Code)
+	}
+}
+
+// A public-device session's background tickets still carry its cap.
+func TestAppTicketPublicSessionCap(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	teachHost(h, "app.example.com")
+	raw, err := signToken(app.cfg.SessionSecret, Token{
+		Type: tokenPortal, Username: "ada",
+		IssuedAt: time.Now().Unix(), Expiry: time.Now().Add(30 * time.Minute).Unix(),
+		NoRenew: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := postAs(h, "/api/ticket", "https://app.example.com",
+		[]*http.Cookie{{Name: app.cfg.CookieName, Value: raw}},
+		map[string]string{"rd": "https://app.example.com/"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("public-session app ticket: %d: %s", w.Code, w.Body)
+	}
+	var resp struct{ Redirect string }
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	u, _ := url.Parse(resp.Redirect)
+	e, ok := app.codes.Take("ticket", u.Query().Get(ticketParam))
+	if !ok || e.SvcCap.IsZero() {
+		t.Fatalf("public-device cap lost on background mint: %+v", e)
+	}
+}
+
+// The preflight answers only gated origins, and only on /api/ticket.
+func TestTicketPreflight(t *testing.T) {
+	_, h := testApp(t)
+	teachHost(h, "app.example.com")
+	pre := func(path, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("OPTIONS", path, nil)
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Access-Control-Request-Method", "POST")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	w := pre("/api/ticket", "https://app.example.com")
+	if w.Code != http.StatusNoContent ||
+		w.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" ||
+		w.Header().Get("Access-Control-Allow-Methods") != "POST" ||
+		w.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("preflight for gated origin: %d %v", w.Code, w.Header())
+	}
+	if w := pre("/api/ticket", "https://ghost.example.com"); w.Code != http.StatusForbidden ||
+		w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("preflight for unlearned origin: %d", w.Code)
+	}
+	if w := pre("/api/keys", "https://app.example.com"); w.Code == http.StatusNoContent {
+		t.Fatal("another endpoint answered a preflight")
+	}
+}
+
+// The forwarded 401 names the portal; non-forwarded requests and the
+// HTML bounce are unchanged.
+func TestVerify401NamesPortal(t *testing.T) {
+	_, h := testApp(t)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, fwdReq("/verify", "app.example.com", "/x"))
+	if w.Code != http.StatusUnauthorized || w.Header().Get("X-Stile-Portal") != "https://tap.example.com" {
+		t.Fatalf("401 missing portal header: %d %q", w.Code, w.Header().Get("X-Stile-Portal"))
+	}
+	r2 := httptest.NewRequest("GET", "/verify", nil)
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, r2)
+	if w2.Header().Get("X-Stile-Portal") != "" {
+		t.Fatal("portal header on a non-forwarded request")
+	}
+	r3 := fwdReq("/verify", "app.example.com", "/x")
+	r3.Header.Set("Accept", "text/html")
+	w3 := httptest.NewRecorder()
+	h.ServeHTTP(w3, r3)
+	if w3.Code != http.StatusFound || w3.Header().Get("X-Stile-Portal") != "" {
+		t.Fatalf("HTML bounce changed: %d", w3.Code)
+	}
+}
