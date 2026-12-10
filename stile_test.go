@@ -246,7 +246,7 @@ func TestVerifyRequiresForwardAuthContext(t *testing.T) {
 func TestVerifyRefusedOnPortalHost(t *testing.T) {
 	app, h := testApp(t)
 	addFakeUser(t, app, "ada")
-	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "ada", Host: "app.example.com"}, time.Minute)
+	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "ada", Host: "app.example.com", IP: "192.0.2.1"}, time.Minute)
 
 	r := fwdReq("/verify", "app.example.com", "/?"+ticketParam+"="+code)
 	r.Host = "tap.example.com" // arrived via the portal route
@@ -430,7 +430,7 @@ func TestTicketMintAndRedeem(t *testing.T) {
 func TestTicketHostBinding(t *testing.T) {
 	app, h := testApp(t)
 	addFakeUser(t, app, "ada")
-	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "ada", Host: "app.example.com"}, time.Minute)
+	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "ada", Host: "app.example.com", IP: "192.0.2.1"}, time.Minute)
 
 	r := fwdReq("/verify", "other.example.com", "/?"+ticketParam+"="+code)
 	r.Header.Set("Accept", "application/json")
@@ -937,10 +937,10 @@ func TestRenewalLineageCap(t *testing.T) {
 func TestTicketRedirectPortalPortInsensitive(t *testing.T) {
 	app, _ := testApp(t)
 	target := "https://tap.example.com:443/x"
-	if got := app.ticketRedirect("ada", target, time.Time{}); got != target {
+	if got := app.ticketRedirect("ada", target, time.Time{}, "192.0.2.1"); got != target {
 		t.Fatalf("portal target with explicit port got ticketed: %q", got)
 	}
-	if got := app.ticketRedirect("ada", "https://app.example.com/x", time.Time{}); !strings.Contains(got, ticketParam+"=") {
+	if got := app.ticketRedirect("ada", "https://app.example.com/x", time.Time{}, "192.0.2.1"); !strings.Contains(got, ticketParam+"=") {
 		t.Fatalf("app target not ticketed: %q", got)
 	}
 }
@@ -1455,7 +1455,7 @@ func TestHostPolicyEnforced(t *testing.T) {
 	}
 
 	// Redemption re-checks policy even for an already-minted ticket.
-	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "zoe", Host: "other.example.com"}, time.Minute)
+	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "zoe", Host: "other.example.com", IP: "192.0.2.1"}, time.Minute)
 	r3 := fwdReq("/verify", "other.example.com", "/?"+ticketParam+"="+code)
 	r3.Header.Set("Accept", "application/json")
 	w3 := httptest.NewRecorder()
@@ -2124,5 +2124,29 @@ func TestVerify401NamesPortal(t *testing.T) {
 	h.ServeHTTP(w3, r3)
 	if w3.Code != http.StatusFound || w3.Header().Get("X-Stile-Portal") != "" {
 		t.Fatalf("HTML bounce changed: %d", w3.Code)
+	}
+}
+
+// F1 (renewal round): a ticket binds at mint to the minting client's
+// address — an exfiltrated code redeemed from other hardware is refused
+// and burned, restoring the pre-renewal same-device boundary.
+func TestTicketIPBinding(t *testing.T) {
+	app, h := testApp(t)
+	addFakeUser(t, app, "ada")
+	code := app.codes.Put(codeEntry{Kind: "ticket", Username: "ada", Host: "app.example.com", IP: "198.51.100.7"}, time.Minute)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, fwdReq("/verify", "app.example.com", "/?"+ticketParam+"="+code))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("cross-client ticket redeemed: %d", w.Code)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == svcCookieName && c.Value != "" {
+			t.Fatal("service cookie minted for a cross-client ticket")
+		}
+	}
+	// Burned on the refused attempt: nobody can replay it, including the
+	// rightful client — which just re-bounces for a fresh one.
+	if _, ok := app.codes.Take("ticket", code); ok {
+		t.Fatal("refused ticket survived its refusal")
 	}
 }

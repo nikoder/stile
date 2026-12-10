@@ -21,7 +21,17 @@ type codeEntry struct {
 	Hosts []string
 	// SvcCap (ticket only, zero = none) caps the minted service cookie's
 	// expiry — tickets from a public-device session must not outlive it.
-	SvcCap  time.Time
+	SvcCap time.Time
+	// IP (ticket only): the client address the ticket was minted for;
+	// redemption requires the same address. A ticket is a bearer code,
+	// and background renewal makes it readable to page JS — without the
+	// binding, an exfiltrated code could be redeemed into a full-TTL
+	// service cookie on hardware the user doesn't control. Mint and
+	// redemption come from the same device seconds apart in every
+	// legitimate flow (single trusted proxy, so the address is the real
+	// per-device one), and a mismatch self-heals via the ordinary
+	// re-bounce.
+	IP      string
 	Expires time.Time
 }
 

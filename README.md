@@ -53,7 +53,11 @@ The two-tier design is preserved: renewal still happens at the portal,
 mediated by the portal session; no cookie can renew itself. The ticket
 is bound to the requesting origin's **own host**, so a page (even a
 compromised one) can obtain nothing a top-level visit to itself wouldn't
-already give its user, and never a ticket for another app. A 401 from
+already give its user, and never a ticket for another app. Every ticket
+is also bound to the **client address that minted it** and refused (and
+burned) from any other — a page necessarily holds its ticket briefly in
+script, and the binding keeps an exfiltrated code from becoming a
+session on hardware the user doesn't control. A 401 from
 the portal means the portal session itself has ended — fall back to a
 top-level navigation so the human can sign in. Background mints
 deliberately do **not** slide the portal session: keeping that alive

@@ -205,6 +205,14 @@ func (a *App) redeemTicket(w http.ResponseWriter, r *http.Request, fwdHost strin
 		log.Printf("refused ticket on %s (ip %s)", fwdHost, clientIP(r))
 		return false
 	}
+	if e.IP != clientIP(r) {
+		// A ticket surfacing from a different client than minted it is the
+		// exfiltration signature the IP binding exists to catch. The code
+		// is already burned (Take), so the rightful client can't replay it
+		// either — it just re-bounces for a fresh one.
+		log.Printf("REFUSED ticket on %s: minted for ip %s, redeemed from %s", fwdHost, e.IP, clientIP(r))
+		return false
+	}
 	rec := a.store.Get(e.Username)
 	if rec == nil || len(rec.Credentials) == 0 || rec.Disputed || !rec.MayAccess(fwdHost) {
 		return false
@@ -403,7 +411,7 @@ func (a *App) handleTicket(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "not authorized for this service", http.StatusForbidden)
 		return
 	}
-	writeJSON(w, map[string]string{"redirect": a.ticketRedirect(tok.Username, target, svcCapFor(tok))})
+	writeJSON(w, map[string]string{"redirect": a.ticketRedirect(tok.Username, target, svcCapFor(tok), clientIP(r))})
 }
 
 // appOrigin reports whether a cross-origin request comes from the page of
@@ -485,8 +493,9 @@ func svcCapFor(tok Token) time.Time {
 }
 
 // ticketRedirect appends a one-time ticket to an app-host target; targets
-// on the portal host itself pass through untouched.
-func (a *App) ticketRedirect(username, target string, svcCap time.Time) string {
+// on the portal host itself pass through untouched. ip binds the ticket
+// to the minting client (see codeEntry.IP).
+func (a *App) ticketRedirect(username, target string, svcCap time.Time, ip string) string {
 	u, err := url.Parse(target)
 	// Hostname comparison on purpose: an explicit default port in the rd
 	// (tap.example.com:443) must not slip past the portal exclusion and
@@ -497,7 +506,7 @@ func (a *App) ticketRedirect(username, target string, svcCap time.Time) string {
 	// The ticket binds the CANONICAL host: an rd carrying :443 must mint
 	// a ticket redeemable against the portless X-Forwarded-Host (raw
 	// binding caused a fail-closed self-bounce loop for such clients).
-	code := a.codes.Put(codeEntry{Kind: "ticket", Username: username, Host: canonHost(u.Host), SvcCap: svcCap}, ticketTTL)
+	code := a.codes.Put(codeEntry{Kind: "ticket", Username: username, Host: canonHost(u.Host), SvcCap: svcCap, IP: ip}, ticketTTL)
 	q := u.Query()
 	q.Set(ticketParam, code)
 	u.RawQuery = q.Encode()
@@ -612,7 +621,7 @@ func (a *App) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 		// itself — they land on the portal instead of the app.
 		redirect = a.cfg.PortalURL.String() + "/"
 	} else {
-		redirect = a.ticketRedirect(rec.Username, redirect, cap)
+		redirect = a.ticketRedirect(rec.Username, redirect, cap, clientIP(r))
 	}
 	log.Printf("login ok: %s (key %q, public=%v, ip %s)", rec.Username, credentialName(rec, cred), public, clientIP(r))
 	writeJSON(w, map[string]string{"redirect": redirect})
