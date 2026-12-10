@@ -57,7 +57,10 @@ already give its user, and never a ticket for another app. Every ticket
 is also bound to the **client address that minted it** and refused (and
 burned) from any other — a page necessarily holds its ticket briefly in
 script, and the binding keeps an exfiltrated code from becoming a
-session on hardware the user doesn't control. A 401 from
+session on hardware the user doesn't control. The binding assumes a
+client reaches the portal and the apps at the **same address**: don't
+split address families between them (a dual-stack client minting over
+one family and redeeming over the other would loop, not self-heal). A 401 from
 the portal means the portal session itself has ended — fall back to a
 top-level navigation so the human can sign in. Background mints
 deliberately do **not** slide the portal session: keeping that alive
